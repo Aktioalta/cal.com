@@ -16,7 +16,7 @@ import type {
 import type { CredentialPayload } from "@calcom/types/Credential";
 
 import getAppKeysFromSlug from "../../_utils/getAppKeysFromSlug";
-import type { ZohoAuthCredentials, FreeBusy, ZohoCalendarListResp } from "../types/ZohoCalendar";
+import type { ZohoAuthCredentials, ZohoCalendarListResp } from "../types/ZohoCalendar";
 import { appKeysSchema as zohoKeysSchema } from "../zod";
 
 class ZohoCalendarService implements Calendar {
@@ -237,68 +237,78 @@ class ZohoCalendarService implements Calendar {
     }
   }
 
-  private parseDateTime = (dateTimeStr: string) => {
-    const dateOnlyFormat = "YYYYMMDD";
-    const dateTimeFormat = "YYYYMMDD[T]HHmmss[Z]";
-    // Check if the string matches the date-only format (YYYYMMDDZ) or date-time format
-    const format = /^\d{8}Z$/.test(dateTimeStr) ? dateOnlyFormat : dateTimeFormat;
-    return dayjs.utc(dateTimeStr, format);
+  private parseEventDateTime = (dateTimeStr: string) => {
+    if (/^\d{8}Z?$/.test(dateTimeStr)) {
+      return dayjs.utc(dateTimeStr.slice(0, 8), "YYYYMMDD");
+    }
+    const parsed = dayjs(dateTimeStr, ["YYYYMMDD[T]HHmmssZ", "YYYYMMDD[T]HHmmssZZ", "YYYYMMDD[T]HHmmss"]);
+    return parsed.isValid() ? parsed.utc() : dayjs.utc(dateTimeStr);
   };
 
-  private async getBusyData(dateFrom: string, dateTo: string, userEmail: string) {
-    const query = stringify({
-      sdate: dateFrom,
-      edate: dateTo,
-      ftype: "eventbased",
-      uemail: userEmail,
+  private async fetchCalendarEvents(range: { start: string; end: string }, calendarId: string) {
+    const encodedId = encodeURIComponent(calendarId);
+    const queryWithInstance = stringify({
+      range: JSON.stringify(range),
+      byinstance: "true",
     });
-
-    const response = await this.fetcher(`/calendars/freebusy?${query}`, {
-      method: "GET",
-    });
-
-    const data = await this.handleData(response, this.log);
-
-    if (data.fb_not_enabled || data.NODATA) return [];
-
-    return (
-      data.freebusy
-        .filter((freebusy: FreeBusy) => freebusy.fbtype === "busy")
-        .map((freebusy: FreeBusy) => ({
-          // using dayjs utc plugin because by default, dayjs parses and displays in local time, which causes a mismatch
-          start: this.parseDateTime(freebusy.startTime).toISOString(),
-          end: this.parseDateTime(freebusy.endTime).toISOString(),
-        })) || []
-    );
+    let response = await this.fetcher(`/calendars/${encodedId}/events?${queryWithInstance}`);
+    if (!response.ok) {
+      this.log.debug("getUnavailability with byinstance=true failed, retrying without byinstance", {
+        status: response.status,
+        calendarId,
+        range,
+      });
+      const fallbackQuery = stringify({ range: JSON.stringify(range) });
+      response = await this.fetcher(`/calendars/${encodedId}/events?${fallbackQuery}`);
+    }
+    if (response.status === 204) {
+      return { events: [] };
+    }
+    return this.handleData(response, this.log);
   }
 
   private async getUnavailability(
     range: { start: string; end: string },
     calendarId: string
   ): Promise<Array<{ start: string; end: string }>> {
-    const query = stringify({
-      range: JSON.stringify(range),
-    });
-    this.log.debug("getUnavailability query", query);
     try {
-      // List all events within the range
-      const response = await this.fetcher(`/calendars/${calendarId}/events?${query}`);
-      const data = await this.handleData(response, this.log);
+      const data = await this.fetchCalendarEvents(range, calendarId);
 
       // Check for no data scenario
-      if (!data.events || data.events.length === 0) return [];
+      if (!Array.isArray(data?.events) || data.events.length === 0) return [];
 
-      return (
-        data.events
-          .filter((event: any) => event.isprivate === false)
-          .map((event: any) => {
-            const start = dayjs(event.dateandtime.start, "YYYYMMDD[T]HHmmssZ").utc().toISOString();
-            const end = dayjs(event.dateandtime.end, "YYYYMMDD[T]HHmmssZ").utc().toISOString();
-            return { start, end };
-          }) || []
-      );
+      const busySlots: Array<{ start: string; end: string }> = [];
+      for (const event of data.events) {
+        try {
+          if (!event?.dateandtime?.start || !event?.dateandtime?.end) continue;
+          // Zoho Calendar transparency: 0 = busy (add to free/busy), 1 = free
+          if (event.transparency === 1 || event.transparency === "1") continue;
+
+          const start = this.parseEventDateTime(event.dateandtime.start);
+          let end = this.parseEventDateTime(event.dateandtime.end);
+          if (!start.isValid() || !end.isValid()) {
+            this.log.debug("getUnavailability skipped event with invalid dates", {
+              calendarId,
+              dateandtime: event.dateandtime,
+            });
+            continue;
+          }
+          if (event.isallday && !end.isAfter(start)) {
+            end = start.add(1, "day");
+          }
+          busySlots.push({ start: start.toISOString(), end: end.toISOString() });
+        } catch (eventError) {
+          this.log.debug("getUnavailability skipped unparseable event", {
+            calendarId,
+            dateandtime: event?.dateandtime,
+            error: eventError,
+          });
+        }
+      }
+
+      return busySlots;
     } catch (error) {
-      this.log.error(error);
+      this.log.error("getUnavailability failed", { calendarId, range, error });
       return [];
     }
   }
@@ -325,18 +335,11 @@ class ZohoCalendarService implements Calendar {
 
       if (!selectedCalendars[0]) return [];
 
-      const userInfo = await this.getUserInfo();
-      const originalStartDate = dayjs(dateFrom);
-      const originalEndDate = dayjs(dateTo);
+      const originalStartDate = dayjs.utc(dateFrom);
+      const originalEndDate = dayjs.utc(dateTo);
       const diff = originalEndDate.diff(originalStartDate, "days");
 
       if (diff <= 30) {
-        const busyData = await this.getBusyData(
-          originalStartDate.format("YYYYMMDD[T]HHmmss[Z]"),
-          originalEndDate.format("YYYYMMDD[T]HHmmss[Z]"),
-          userInfo.Email
-        );
-
         const unavailabilityData = await Promise.all(
           queryIds.map((calendarId) =>
             this.getUnavailability(
@@ -349,12 +352,10 @@ class ZohoCalendarService implements Calendar {
           )
         );
 
-        const unavailability = unavailabilityData.flat();
-
-        return busyData.concat(unavailability);
+        return unavailabilityData.flat();
       } else {
-        // Zoho only supports 31 days of freebusy data
-        const busyData = [];
+        // Zoho Calendar events API range cannot exceed 31 days
+        const busyData: EventBusyDate[] = [];
 
         const loopsNumber = Math.ceil(diff / 30);
 
@@ -363,14 +364,6 @@ class ZohoCalendarService implements Calendar {
 
         for (let i = 0; i < loopsNumber; i++) {
           if (endDate.isAfter(originalEndDate)) endDate = originalEndDate;
-
-          busyData.push(
-            ...(await this.getBusyData(
-              startDate.format("YYYYMMDD[T]HHmmss[Z]"),
-              endDate.format("YYYYMMDD[T]HHmmss[Z]"),
-              userInfo.Email
-            ))
-          );
 
           const unavailabilityData = await Promise.all(
             queryIds.map((calendarId) =>
@@ -384,9 +377,7 @@ class ZohoCalendarService implements Calendar {
             )
           );
 
-          const unavailability = unavailabilityData.flat();
-
-          busyData.push(...unavailability);
+          busyData.push(...unavailabilityData.flat());
 
           startDate = endDate.add(1, "minutes");
           endDate = startDate.add(30, "days");
